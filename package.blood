@@ -1,0 +1,9 @@
+/// Boop the Empress: rules and physics. No imports, no allocation: the host lends one f32 array.
+Package {
+    name: "boop"
+    src: "."
+    entry: "boop.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["boop_*"] }
+}

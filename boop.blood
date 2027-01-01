@@ -1,0 +1,592 @@
+/// Boop the Empress: every rule and all of the physics. JavaScript draws, plays sound and reads input.
+///
+/// State (kit owns 0..70): 80 mode (0 menu, 1 play, 2 rush, 3 over), 81 seconds left, 82 combo,
+/// 83 frozen, 84 wobble 0..1, 85 happy timer, 86 target spot (-1 none), 87 target angle,
+/// 88 target length, 89 target age, 90 target sway, 91..93 goal in the world, 94 screen limit,
+/// 95..97 result of boop_bend, 98 hardest pull now, 99 boops.
+/// Pulls from 100, 8 of 16: on, held, origin xyz, offset xyz, speed xyz, wanted xyz, radius, spare.
+/// Loose parts from 230, 5 of 20 (ears, jowls, jaw): rest xyz, radius, weight, offset xyz, home xyz,
+/// speed xyz, last world xyz, last world speed xyz. 330 loose parts ready, 332 ear tips, 2 of 6.
+/// Coins from 350, 70 of 13: life, place xyz, speed xyz, turn xyz, spin xyz. 1261 next coin.
+/// Head: 1262..1270 rotation by rows, 1271 yaw, 1272 pitch, 1273 wanted yaw, 1274 wanted pitch,
+/// 1275 nose shake, 1276 wet-dog shake. Spots from 1300, 7 of 5: xyz, angle, spread.
+/// Events: 1 target hit (x, y, combo), 2 time is up, 3 she starts to shake off.
+namespace boop
+
+const LEN: u64 = 1340
+const P: u64 = 100
+const P_N: u64 = 8
+const LP: u64 = 230
+const LP_N: u64 = 5
+const EAR: u64 = 332
+const COIN: u64 = 350
+const COIN_N: u64 = 70
+const ROT: u64 = 1262
+const SPOT: u64 = 1300
+const SPOT_N: u64 = 7
+const ROUND: f32 = 45.0
+const SHAKE: f32 = 1.15
+
+/// e to the power of -v, for v >= 0.
+pub fn decay(v: f32) -> f32 {
+    if v > 40.0 { return 0.0 }
+    let x: f32 = v / 64.0
+    let y: f32 = 1.0 / (1.0 + x + x * x * 0.5 + x * x * x * 0.16666667 + x * x * x * x * 0.041666668)
+    let i: u64 = 0
+    while i < 6 {
+        y = y * y
+        i += 1
+    }
+    return y
+}
+
+priv fn len3(g: [f32], p: u64) -> f32 {
+    return std.f32.sqrt(g[p] * g[p] + g[p + 1] * g[p + 1] + g[p + 2] * g[p + 2])
+}
+
+/// Shortens the vector at `p` to at most `most`.
+priv fn cap(mut g: [f32], p: u64, most: f32) {
+    let l: f32 = len3(g, p)
+    if l <= most { return }
+    let k: f32 = most / l
+    g[p] = g[p] * k
+    g[p + 1] = g[p + 1] * k
+    g[p + 2] = g[p + 2] * k
+}
+
+/// Head space to world space; `axis` is 0 for x, 1 for y, 2 for z.
+priv fn turned(g: [f32], axis: u64, x: f32, y: f32, z: f32) -> f32 {
+    let r: u64 = ROT + axis * 3
+    return g[r] * x + g[r + 1] * y + g[r + 2] * z
+}
+
+/// World space back to head space.
+priv fn unturned(g: [f32], axis: u64, x: f32, y: f32, z: f32) -> f32 {
+    let r: u64 = ROT + axis
+    return g[r] * x + g[r + 3] * y + g[r + 6] * z
+}
+
+/// The stretch: where a point of the resting face is now, along one axis.
+priv fn bent(g: [f32], axis: u64, x: f32, y: f32, z: f32) -> f32 {
+    let out: f32 = if axis == 0 { x } else if axis == 1 { y } else { z }
+    let i: u64 = 0
+    while i < P_N {
+        let p: u64 = P + i * 16
+        if g[p] > 0.0 {
+            let dx: f32 = x - g[p + 2]
+            let dy: f32 = y - g[p + 3]
+            let dz: f32 = z - g[p + 4]
+            let r: f32 = g[p + 14]
+            out += g[p + 5 + axis] * decay((dx * dx + dy * dy + dz * dz) / (r * r))
+        }
+        i += 1
+    }
+    return out
+}
+
+/// A free pull, or the weakest one that nobody holds.
+priv fn free_pull(g: [f32]) -> u64 {
+    let best: u64 = P_N - 1
+    let least: f32 = 1000.0
+    let i: u64 = 0
+    while i < P_N {
+        let p: u64 = P + i * 16
+        if g[p] == 0.0 { return i }
+        if g[p + 1] == 0.0 && len3(g, p + 5) < least {
+            least = len3(g, p + 5)
+            best = i
+        }
+        i += 1
+    }
+    return best
+}
+
+priv fn start_pull(mut g: [f32], x: f32, y: f32, z: f32, r: f32) -> u64 {
+    let i: u64 = free_pull(g)
+    let p: u64 = P + i * 16
+    let k: u64 = 0
+    while k < 16 {
+        g[p + k] = 0.0
+        k += 1
+    }
+    g[p] = 1.0
+    g[p + 2] = x
+    g[p + 3] = y
+    g[p + 4] = z
+    g[p + 14] = r
+    return i
+}
+
+priv fn let_go(mut g: [f32]) {
+    let i: u64 = 0
+    while i < P_N {
+        g[P + i * 16 + 1] = 0.0
+        i += 1
+    }
+}
+
+/// Held skin follows the finger; free skin is a damped spring; frozen skin stays.
+priv fn pulls(mut g: [f32], dt: f32) {
+    let stiff: f32 = 140.0 - g[84] * 70.0
+    let drag: f32 = decay((13.0 - g[84] * 10.0) * dt * 0.55)
+    g[98] = 0.0
+    let i: u64 = 0
+    while i < P_N {
+        let p: u64 = P + i * 16
+        if g[p] > 0.0 {
+            let held: bool = g[p + 1] > 0.0
+            let k: u64 = 0
+            while k < 3 {
+                let d: u64 = p + 5 + k
+                if held {
+                    g[d + 3] = (g[d + 6] - g[d]) * 22.0
+                    g[d] = g[d] + g[d + 3] * dt
+                } else if g[83] == 0.0 {
+                    g[d + 3] = (g[d + 3] - g[d] * stiff * dt) * drag
+                    g[d] = g[d] + g[d + 3] * dt
+                }
+                k += 1
+            }
+            if held { g[98] = std.num.max(g[98], len3(g, p + 5)) }
+            if !held && g[83] == 0.0 && len3(g, p + 5) < 0.004 && len3(g, p + 8) < 0.03 { g[p] = 0.0 }
+        }
+        i += 1
+    }
+}
+
+/// Eases her head to where it is wanted, adds breathing and shakes, and rebuilds the rotation.
+priv fn head(mut g: [f32], dt: f32) {
+    let t: f32 = g[2]
+    if g[80] == 0.0 {
+        g[1273] = std.f32.sin(t * 0.6) * 0.28
+        g[1274] = std.f32.sin(t * 0.45) * 0.05
+    }
+    let k: f32 = 1.0 - decay(dt * 8.0)
+    g[1271] = kit.mix(g[1271], g[1273], k)
+    g[1272] = kit.mix(g[1272], g[1274], k)
+    g[1275] = std.num.max(0.0, g[1275] - dt)
+    g[1276] = std.num.max(0.0, g[1276] - dt)
+    let wet: f32 = std.f32.sin(kit.limit((SHAKE - g[1276]) / SHAKE, 0.0, 1.0) * 3.1415927)
+    let a: f32 = g[1272] + std.f32.sin(t * 1.3) * 0.012
+    let b: f32 = g[1271] + std.f32.sin(g[1275] * 50.0) * g[1275] * 0.5 + std.f32.sin(t * 34.0) * wet * 0.5
+    let c: f32 = std.f32.sin(t * 0.9) * 0.012 + std.f32.cos(t * 34.0) * wet * 0.2
+    let sa: f32 = std.f32.sin(a)
+    let ca: f32 = std.f32.cos(a)
+    let sb: f32 = std.f32.sin(b)
+    let cb: f32 = std.f32.cos(b)
+    let sc: f32 = std.f32.sin(c)
+    let cc: f32 = std.f32.cos(c)
+    g[ROT] = cb * cc
+    g[ROT + 1] = -1.0 * cb * sc
+    g[ROT + 2] = sb
+    g[ROT + 3] = ca * sc + sa * cc * sb
+    g[ROT + 4] = ca * cc - sa * sc * sb
+    g[ROT + 5] = -1.0 * sa * cb
+    g[ROT + 6] = sa * sc - ca * cc * sb
+    g[ROT + 7] = sa * cc + ca * sc * sb
+    g[ROT + 8] = ca * cb
+}
+
+/// What her ears and jaw want to do: pant when happy, close and flatten when stretched, twitch at rest.
+priv fn mood(mut g: [f32], dt: f32) {
+    g[85] = std.num.max(0.0, g[85] - dt)
+    let t: f32 = g[2]
+    let sore: bool = g[98] > 0.25
+    let calm: bool = g[80] == 0.0 || g[80] == 3.0 || g[85] > 0.0 || std.f32.fract(t / 9.0) < 0.5
+    let open: f32 = if sore { -0.1 } else if calm { 0.5 + 0.14 * std.f32.sin(t * 13.0) } else { -0.25 }
+    let jaw: u64 = LP + 80
+    g[jaw + 9] = -0.2 * open
+    g[jaw + 10] = -0.03 * open
+    let flat: f32 = if sore { 1.0 } else { 0.0 }
+    let perk: f32 = if g[85] > 0.0 { 1.0 } else { 0.0 }
+    let beat: f32 = t / 6.3
+    let turn: f32 = if std.f32.fract(beat * 0.5) < 0.5 { 0.0 } else { 1.0 }
+    let i: u64 = 0
+    while i < 2 {
+        let p: u64 = LP + i * 20
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let flick: f32 = if std.f32.fract(beat) < 0.03 && turn == i.to_f32() { 0.14 } else { 0.0 }
+        g[p + 8] = side * (0.02 * perk - 0.1 * flat)
+        g[p + 9] = 0.1 * perk - 0.16 * flat + flick
+        g[p + 10] = -0.12 * flat
+        i += 1
+    }
+}
+
+/// Ears, jowls and jaw hang on springs and lag behind the head. Each ear tip whips after its ear.
+priv fn loose(mut g: [f32], dt: f32) {
+    let ready: bool = g[330] > 0.0
+    let i: u64 = 0
+    while i < LP_N {
+        let p: u64 = LP + i * 20
+        let ear: bool = i < 2
+        let gone: [f32; 3] = [0.0f32; 3]
+        let k: u64 = 0
+        while k < 3 {
+            let now: f32 = turned(g, k, g[p], g[p + 1], g[p + 2])
+            if ready {
+                let v: f32 = (now - g[p + 14 + k]) / dt
+                gone[k] = v - g[p + 17 + k]
+                g[p + 17 + k] = v
+            }
+            g[p + 14 + k] = now
+            k += 1
+        }
+        let big: f32 = std.f32.sqrt(gone[0] * gone[0] + gone[1] * gone[1] + gone[2] * gone[2])
+        let kick: f32 = (if big > 3.0 { 3.0 / big } else { 1.0 }) * g[p + 4] * -0.8
+        k = 0
+        while k < 3 {
+            g[p + 11 + k] = g[p + 11 + k] + kick * unturned(g, k, gone[0], gone[1], gone[2])
+            k += 1
+        }
+        let h: f32 = dt / 4.0
+        let stiff: f32 = if ear { 105.0 } else { 210.0 }
+        let drag: f32 = decay((if ear { 3.6 } else { 6.5 }) * h)
+        let tip_drag: f32 = decay(3.2 * h)
+        let s: u64 = 0
+        while s < 4 {
+            k = 0
+            while k < 3 {
+                let d: u64 = p + 5 + k
+                g[d + 6] = (g[d + 6] + (g[d + 3] - g[d]) * stiff * h) * drag
+                g[d] = g[d] + g[d + 6] * h
+                if ear {
+                    let e: u64 = EAR + i * 6 + k
+                    g[e + 3] = (g[e + 3] - g[d + 6] * h * 9.0 - g[e] * 60.0 * h) * tip_drag
+                    g[e] = g[e] + g[e + 3] * h
+                }
+                k += 1
+            }
+            s += 1
+        }
+        cap(mut g, p + 5, if ear { 0.6 } else { 0.5 })
+        if ear { cap(mut g, EAR + i * 6, 0.4) }
+        i += 1
+    }
+    g[330] = 1.0
+}
+
+priv fn burst(mut g: [f32], x: f32, y: f32, z: f32, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        let c: u64 = COIN + g[1261].to_u64() * 13
+        g[1261] = if g[1261] + 1.0 >= COIN_N.to_f32() { 0.0 } else { g[1261] + 1.0 }
+        g[c] = 1.6
+        g[c + 1] = x
+        g[c + 2] = y
+        g[c + 3] = z
+        g[c + 4] = kit.range(mut g, -2.0, 2.0)
+        g[c + 5] = kit.range(mut g, 1.6, 4.6)
+        g[c + 6] = kit.range(mut g, 1.0, 3.0)
+        g[c + 10] = kit.range(mut g, 0.0, 14.0)
+        g[c + 11] = kit.range(mut g, 0.0, 14.0)
+        g[c + 12] = kit.range(mut g, 0.0, 14.0)
+        i += 1
+    }
+}
+
+priv fn coins(mut g: [f32], dt: f32) {
+    let i: u64 = 0
+    while i < COIN_N {
+        let c: u64 = COIN + i * 13
+        if g[c] > 0.0 {
+            g[c] = g[c] - dt
+            g[c + 5] = g[c + 5] - 9.0 * dt
+            let k: u64 = 1
+            while k < 4 {
+                g[c + k] = g[c + k] + g[c + k + 3] * dt
+                g[c + k + 6] = g[c + k + 6] + g[c + k + 9] * dt
+                k += 1
+            }
+        }
+        i += 1
+    }
+}
+
+/// Puts the ring where the current target wants it, kept on screen. Returns its distance from the spot.
+priv fn aim(mut g: [f32]) -> f32 {
+    let s: u64 = SPOT + g[86].to_u64() * 5
+    let x: f32 = turned(g, 0, g[s], g[s + 1], g[s + 2])
+    let y: f32 = turned(g, 1, g[s], g[s + 1], g[s + 2])
+    let a: f32 = g[87] + std.f32.sin(g[89] * 2.0) * g[90]
+    g[91] = kit.limit(x + std.f32.cos(a) * g[88], -1.0 * g[94], g[94])
+    g[92] = kit.limit(y + std.f32.sin(a) * g[88], -1.5, 1.62)
+    g[93] = turned(g, 2, g[s], g[s + 1], g[s + 2])
+    return kit.dist(x, y, g[91], g[92])
+}
+
+/// Picks a new spot and a pull that is long enough to feel good.
+priv fn next_target(mut g: [f32]) {
+    let old: f32 = g[86]
+    let tries: u64 = 0
+    while tries < 40 {
+        g[86] = kit.below(mut g, SPOT_N.to_f32())
+        let s: u64 = SPOT + g[86].to_u64() * 5
+        g[87] = (g[s + 3] + kit.range(mut g, -0.5, 0.5) * g[s + 4]) * 0.017453292
+        g[88] = kit.range(mut g, 0.62, 0.96) + std.num.min(0.25, g[3] * 0.01)
+        g[89] = 0.0
+        g[90] = if g[3] >= 8.0 { 0.35 } else { 0.0 }
+        tries += 1
+        if g[86] != old && aim(mut g) > 0.5 { return }
+    }
+}
+
+/// Is a finger holding the skin near the target spot?
+priv fn holding(g: [f32]) -> bool {
+    let s: u64 = SPOT + g[86].to_u64() * 5
+    let i: u64 = 0
+    while i < P_N {
+        let p: u64 = P + i * 16
+        if g[p] > 0.0 && g[p + 1] > 0.0 {
+            let dx: f32 = g[p + 2] - g[s]
+            let dy: f32 = g[p + 3] - g[s + 1]
+            let dz: f32 = g[p + 4] - g[s + 2]
+            if dx * dx + dy * dy + dz * dz < 0.385 { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+priv fn rush(mut g: [f32], dt: f32) {
+    g[81] = g[81] - dt
+    g[89] = g[89] + dt
+    let _far: f32 = aim(mut g)
+    let s: u64 = SPOT + g[86].to_u64() * 5
+    let x: f32 = bent(g, 0, g[s], g[s + 1], g[s + 2])
+    let y: f32 = bent(g, 1, g[s], g[s + 1], g[s + 2])
+    let z: f32 = bent(g, 2, g[s], g[s + 1], g[s + 2])
+    if holding(g) && kit.dist(turned(g, 0, x, y, z), turned(g, 1, x, y, z), g[91], g[92]) < 0.21 {
+        g[82] = if g[89] < 1.8 { g[82] + 1.0 } else { 0.0 }
+        let royal: bool = g[82] >= 3.0
+        g[3] = g[3] + (if royal { 2.0 } else { 1.0 })
+        g[81] = std.num.min(ROUND, g[81] + 1.1)
+        kit.emit(mut g, 1.0, g[91], g[92], g[82])
+        burst(mut g, g[91], g[92], g[93], if royal { 22 } else { 10 })
+        let_go(mut g)
+        next_target(mut g)
+    }
+    if g[81] <= 0.0 {
+        g[81] = 0.0
+        g[80] = 3.0
+        let_go(mut g)
+        kit.emit(mut g, 2.0, 0.0, 0.0, g[3])
+    }
+}
+
+/// On the menu something tugs at her now and then.
+priv fn idle(mut g: [f32], dt: f32) {
+    if kit.rnd(mut g) > dt * 0.22 { return }
+    let i: u64 = 0
+    while i < P_N {
+        if g[P + i * 16] > 0.0 { return }
+        i += 1
+    }
+    let s: u64 = SPOT + kit.below(mut g, SPOT_N.to_f32()).to_u64() * 5
+    let n: u64 = start_pull(mut g, g[s], g[s + 1], g[s + 2], 0.5)
+    let p: u64 = P + n * 16
+    g[p + 8] = (if g[s] == 0.0 { 0.2 } else { g[s] }) * 7.0
+    g[p + 9] = kit.range(mut g, -2.1, 4.9)
+    g[p + 10] = 2.0
+}
+
+priv fn part(mut g: [f32], i: u64, x: f32, y: f32, z: f32, r: f32, weight: f32) {
+    let p: u64 = LP + i * 20
+    g[p] = x
+    g[p + 1] = y
+    g[p + 2] = z
+    g[p + 3] = r
+    g[p + 4] = weight
+}
+
+@export("boop_init")
+pub fn boop_init(mut g: [f32], h: f32, seed: u32) {
+    if g.len() < LEN { return }
+    kit.reset(mut g, LEN, h, seed)
+    part(mut g, 0, -1.46, 0.74, 0.31, 0.42, 1.25)
+    part(mut g, 1, 1.46, 0.74, 0.31, 0.42, 1.25)
+    part(mut g, 2, -0.34, -0.55, 1.22, 0.34, 0.4)
+    part(mut g, 3, 0.34, -0.55, 1.22, 0.34, 0.4)
+    part(mut g, 4, 0.0, -0.86, 1.2, 0.34, 0.25)
+    g[84] = 0.6
+    g[86] = -1.0
+    g[94] = 1.9
+    g[ROT] = 1.0
+    g[ROT + 4] = 1.0
+    g[ROT + 8] = 1.0
+}
+
+/// Tells the rules where a grabbable spot sits on the sculpture.
+@export("boop_spot")
+pub fn boop_spot(mut g: [f32], i: u32, x: f32, y: f32, z: f32, angle: f32, spread: f32) {
+    if g.len() < LEN || i.to_u64() >= SPOT_N { return }
+    let s: u64 = SPOT + i.to_u64() * 5
+    g[s] = x
+    g[s + 1] = y
+    g[s + 2] = z
+    g[s + 3] = angle
+    g[s + 4] = spread
+}
+
+/// Starts a mode: 0 menu, 1 play, 2 rush.
+@export("boop_start")
+pub fn boop_start(mut g: [f32], mode: u32) {
+    if g.len() < LEN { return }
+    let_go(mut g)
+    g[80] = mode.to_f32()
+    g[81] = ROUND
+    g[82] = 0.0
+    g[83] = 0.0
+    g[1273] = 0.0
+    g[1274] = 0.0
+    g[86] = -1.0
+    if mode == 0 { return }
+    g[3] = 0.0
+    if mode == 2 { next_target(mut g) }
+}
+
+/// Pinches the resting skin at a point. Returns which pull it is.
+@export("boop_grab")
+pub fn boop_grab(mut g: [f32], x: f32, y: f32, z: f32, r: f32) -> u32 {
+    if g.len() < LEN { return 0 }
+    let i: u64 = start_pull(mut g, x, y, z, r)
+    g[P + i * 16 + 1] = 1.0
+    return i.to_u32()
+}
+
+/// How far forward her face reaches at x, y: the skull, then the long snout with nose and tongue.
+priv fn front(x: f32, y: f32) -> f32 {
+    let q: f32 = 1.0 - x * x / 1.5 - y * y / 1.2
+    let skull: f32 = if q > 0.0 { std.f32.sqrt(q) * 0.95 } else { -0.4 }
+    let u: f32 = x * x / 0.3 + (y + 0.45) * (y + 0.45) / 0.36
+    return skull + 1.02 * decay(u * u * 0.6)
+}
+
+/// Moves a held pull. The world offset gets harder to extend, like rubber.
+@export("boop_drag")
+pub fn boop_drag(mut g: [f32], i: u32, x: f32, y: f32, z: f32) {
+    if g.len() < LEN || i.to_u64() >= P_N { return }
+    let p: u64 = P + i.to_u64() * 16
+    let l: f32 = std.f32.sqrt(x * x + y * y + z * z)
+    let e: f32 = decay(2.0 * l / 2.1)
+    let k: f32 = if l > 0.0001 { 2.1 * (1.0 - e) / (1.0 + e) / l } else { 1.0 }
+    let a: u64 = 0
+    while a < 3 {
+        g[p + 11 + a] = unturned(g, a, x, y, z) * k
+        a += 1
+    }
+    // Stretched skin rides over whatever it crosses, toward the camera, never through the snout.
+    let ox: f32 = g[p + 2] + g[p + 11]
+    let oy: f32 = g[p + 3] + g[p + 12]
+    let oz: f32 = g[p + 4] + g[p + 13]
+    let over: f32 = kit.limit(front(ox, oy) + 0.34 - oz, 0.0, 1.5) * kit.limit(l * 3.0 - 0.3, 0.0, 1.0)
+    let wx: f32 = turned(g, 0, ox, oy, oz) / -7.4
+    let wy: f32 = turned(g, 1, ox, oy, oz) / -7.4
+    a = 0
+    while a < 3 {
+        g[p + 11 + a] += unturned(g, a, wx, wy, 1.0) * over
+        a += 1
+    }
+}
+
+/// Lets go. `tap` 0 is a stretch, 1 a slap, 2 a boop on the nose. Returns how far it was stretched.
+@export("boop_drop")
+pub fn boop_drop(mut g: [f32], i: u32, tap: u32) -> f32 {
+    if g.len() < LEN || i.to_u64() >= P_N { return 0.0 }
+    let p: u64 = P + i.to_u64() * 16
+    let l: f32 = len3(g, p + 5)
+    g[p + 1] = 0.0
+    if tap == 0 {
+        if g[83] == 0.0 { g[85] = 2.5 }
+        return l
+    }
+    let push: f32 = if tap == 2 { -0.34 } else { -0.2 }
+    let a: u64 = 0
+    while a < 3 {
+        g[p + 5 + a] = unturned(g, a, 0.0, 0.0, push)
+        g[p + 8 + a] = 0.0
+        a += 1
+    }
+    if g[83] != 0.0 { g[p] = 0.0 }
+    if tap == 2 {
+        g[85] = 3.0
+        g[1275] = 0.35
+        g[99] = g[99] + 1.0
+    }
+    return l
+}
+
+/// Shakes like a wet dog.
+@export("boop_shake")
+pub fn boop_shake(mut g: [f32]) {
+    if g.len() < LEN { return }
+    g[1276] = SHAKE
+    kit.emit(mut g, 3.0, 0.0, 0.0, 0.0)
+}
+
+@export("boop_turn")
+pub fn boop_turn(mut g: [f32], yaw: f32, pitch: f32) {
+    if g.len() < LEN || g[80] != 1.0 { return }
+    g[1273] = kit.limit(g[1273] + yaw, -1.25, 1.25)
+    g[1274] = kit.limit(g[1274] + pitch, -0.5, 0.5)
+}
+
+@export("boop_coins")
+pub fn boop_coins(mut g: [f32], x: f32, y: f32, z: f32, n: u32) {
+    if g.len() < LEN { return }
+    burst(mut g, x, y, z, n.to_u64())
+}
+
+/// Where a point of the resting face is now, left in 95..97.
+@export("boop_bend")
+pub fn boop_bend(mut g: [f32], x: f32, y: f32, z: f32) {
+    if g.len() < LEN { return }
+    let a: f32 = bent(g, 0, x, y, z)
+    let b: f32 = bent(g, 1, x, y, z)
+    g[97] = bent(g, 2, x, y, z)
+    g[95] = a
+    g[96] = b
+}
+
+/// One frame. When `paused` is 1 only the head keeps breathing.
+@export("boop_step")
+pub fn boop_step(mut g: [f32], limit: f32, paused: u32, dt: f32) {
+    if g.len() < LEN || dt <= 0.0 { return }
+    g[5] = 0.0
+    g[2] = g[2] + dt
+    g[94] = limit
+    if paused == 0 {
+        let h: f32 = dt / 3.0
+        let i: u64 = 0
+        while i < 3 {
+            pulls(mut g, h)
+            i += 1
+        }
+        coins(mut g, dt)
+    }
+    if g[80] == 0.0 { idle(mut g, dt) }
+    head(mut g, dt)
+    mood(mut g, dt)
+    loose(mut g, dt)
+    if g[80] == 2.0 && paused == 0 { rush(mut g, dt) }
+}
+
+/// Entry point; reaches every export so the linker keeps them.
+@export("boop_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50 {
+        let g: [f32; 1340] = [0.0f32; 1340]
+        boop_init(mut g, 1.0, 1)
+        boop_spot(mut g, 0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        boop_start(mut g, 2)
+        let i: u32 = boop_grab(mut g, 0.0, 0.0, 0.0, 0.5)
+        boop_drag(mut g, i, 0.0, 0.0, 0.0)
+        let _l: f32 = boop_drop(mut g, i, 0)
+        boop_shake(mut g)
+        boop_turn(mut g, 0.0, 0.0)
+        boop_coins(mut g, 0.0, 0.0, 0.0, 1)
+        boop_bend(mut g, 0.0, 0.0, 0.0)
+        boop_step(mut g, 1.9, 0, 0.016)
+    }
+    return 0x4257_4f50
+}

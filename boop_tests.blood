@@ -1,0 +1,127 @@
+namespace boop_tests
+
+const DT: f32 = 0.016666668
+
+priv fn spot(mut g: [f32], i: u64, x: f32, y: f32, z: f32, angle: f32, spread: f32) {
+    let s: u64 = 1300 + i * 5
+    g[s] = x
+    g[s + 1] = y
+    g[s + 2] = z
+    g[s + 3] = angle
+    g[s + 4] = spread
+}
+
+/// Kuma's spots, as the page sends them.
+priv fn face(mut g: [f32]) {
+    spot(mut g, 0, 0.0, -0.15, 1.5, 180.0, 360.0)
+    spot(mut g, 1, -1.47, 0.72, 0.31, 200.0, 110.0)
+    spot(mut g, 2, 1.47, 0.72, 0.31, -20.0, 110.0)
+    spot(mut g, 3, -1.14, -0.14, 0.34, 190.0, 110.0)
+    spot(mut g, 4, 1.14, -0.14, 0.34, -10.0, 110.0)
+    spot(mut g, 5, 0.0, -0.87, 1.36, 270.0, 110.0)
+    spot(mut g, 6, 0.114, 1.577, 0.7, 90.0, 110.0)
+}
+
+priv fn near(a: f32, b: f32, by: f32) -> bool {
+    return a - b < by && b - a < by
+}
+
+test "decay matches e to the minus v" {
+    assert near(boop.decay(0.0), 1.0, 0.00001)
+    assert near(boop.decay(1.0), 0.36787945, 0.0001)
+    assert near(boop.decay(4.0), 0.018315639, 0.0001)
+    assert boop.decay(50.0) == 0.0
+}
+
+test "a released stretch springs back and settles" {
+    let g: [f32; 1340] = [0.0f32; 1340]
+    boop.boop_init(mut g, 1.0, 7)
+    face(mut g)
+    boop.boop_start(mut g, 1)
+    let i: u32 = boop.boop_grab(mut g, 0.0, -0.15, 1.5, 0.42)
+    boop.boop_drag(mut g, i, 1.0, 0.5, 0.0)
+    for _ in 0..40 { boop.boop_step(mut g, 1.9, 0, DT) }
+    boop.boop_bend(mut g, 0.0, -0.15, 1.5)
+    assert g[95] > 0.7
+    assert boop.boop_drop(mut g, i, 0) > 0.7
+    for _ in 0..600 { boop.boop_step(mut g, 1.9, 0, DT) }
+    assert g[100] == 0.0
+}
+
+test "a frozen stretch stays" {
+    let g: [f32; 1340] = [0.0f32; 1340]
+    boop.boop_init(mut g, 1.0, 7)
+    face(mut g)
+    boop.boop_start(mut g, 1)
+    g[83] = 1.0
+    let i: u32 = boop.boop_grab(mut g, 1.03, -0.18, 0.38, 0.58)
+    boop.boop_drag(mut g, i, 0.8, 0.0, 0.0)
+    for _ in 0..60 { boop.boop_step(mut g, 1.9, 0, DT) }
+    let l: f32 = boop.boop_drop(mut g, i, 0)
+    for _ in 0..600 { boop.boop_step(mut g, 1.9, 0, DT) }
+    assert g[100] == 1.0
+    assert near(g[105], l, 0.1)
+}
+
+test "every target in 200 rounds can be reached and scores" {
+    for seed in 1..201 {
+        let g: [f32; 1340] = [0.0f32; 1340]
+        boop.boop_init(mut g, 1.0, seed.to_u32() * 7919)
+        face(mut g)
+        boop.boop_start(mut g, 2)
+        boop.boop_step(mut g, 1.27, 0, DT)
+        let s: u64 = 1300 + g[86].to_u64() * 5
+        let sx: f32 = g[s]
+        let sy: f32 = g[s + 1]
+        let sz: f32 = g[s + 2]
+        let x: f32 = g[91] - sx
+        let y: f32 = g[92] - sy
+        let i: u32 = boop.boop_grab(mut g, sx, sy, sz, 0.5)
+        for k in 0..90 {
+            if g[3] == 0.0 {
+                let f: f32 = std.num.min(1.4, k.to_f32() * 0.03)
+                boop.boop_drag(mut g, i, x * f, y * f, 0.0)
+                boop.boop_step(mut g, 1.27, 0, DT)
+            }
+        }
+        assert g[3] == 1.0
+    }
+}
+
+test "rush ends when the time runs out" {
+    let g: [f32; 1340] = [0.0f32; 1340]
+    boop.boop_init(mut g, 1.0, 3)
+    face(mut g)
+    boop.boop_start(mut g, 2)
+    for _ in 0..2800 { boop.boop_step(mut g, 1.9, 0, DT) }
+    assert g[80] == 3.0
+    assert g[81] == 0.0
+}
+
+test "random pulling, dropping and shaking never breaks the face" {
+    for seed in 1..21 {
+        let g: [f32; 1340] = [0.0f32; 1340]
+        let r: [f32; 80] = [0.0f32; 80]
+        kit.reset(mut r, 71, 0.0, seed.to_u32() * 7919)
+        boop.boop_init(mut g, 1.0, seed.to_u32())
+        face(mut g)
+        boop.boop_start(mut g, 1)
+        for _ in 0..3600 {
+            let c: f32 = kit.rnd(mut r)
+            if c < 0.02 {
+                let _i: u32 = boop.boop_grab(mut g, kit.range(mut r, -1.2, 1.2), kit.range(mut r, -1.0, 1.5), kit.range(mut r, -1.0, 1.5), 0.5)
+            } else if c < 0.06 {
+                boop.boop_drag(mut g, kit.below(mut r, 8.0).to_u32(), kit.range(mut r, -9.0, 9.0), kit.range(mut r, -9.0, 9.0), kit.range(mut r, -9.0, 9.0))
+            } else if c < 0.09 {
+                let _l: f32 = boop.boop_drop(mut g, kit.below(mut r, 8.0).to_u32(), kit.below(mut r, 3.0).to_u32())
+            } else if c < 0.095 {
+                boop.boop_shake(mut g)
+            }
+            boop.boop_step(mut g, 1.9, 0, kit.range(mut r, 0.004, 0.05))
+        }
+        for k in 0..1340 {
+            assert g[k] == g[k]
+            assert k < 100 || (g[k] < 2000.0 && g[k] > -2000.0)
+        }
+    }
+}
